@@ -39,3 +39,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Claude Code internal files (not part of submission)
+CLAUDE.md
+AGENTS.md
+
+# Helper scripts and generated files (not part of submission)
+generate-qa.mjs
+InterviewQA.docx

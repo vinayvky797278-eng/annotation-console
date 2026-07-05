@@ -1,36 +1,70 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Annotation Console
 
-## Getting Started
+Frontend take-home: real-time annotation activity console.
 
-First, run the development server:
+## Running locally
+
+### 1. Start the mock server
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+cd mock-server
+npm install
+npm run mock
+# → http://localhost:4000  ws://localhost:4000/ws
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### 2. Start the Next.js dev server
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+# from project root
+npm install
+npm run dev
+# → http://localhost:3000
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+### 3. Run tests
 
-## Learn More
+```bash
+npm test
+```
 
-To learn more about Next.js, take a look at the following resources:
+## Stack
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- **Next.js 15** (App Router) + **React 18** + **TypeScript** (strict)
+- **Redux Toolkit** — async thunks + `createEntityAdapter` + `createSelector`
+- **Tailwind CSS**
+- **react-markdown** + **rehype-sanitize** — safe markdown rendering
+- **localforage** — IndexedDB cache
+- **Jest** + **React Testing Library**
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Project structure
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```
+src/
+  types/task.ts          Domain types (discriminated union, TaskStatus enum)
+  lib/normalize.ts       Raw API → clean internal model
+  lib/cache.ts           localforage read/write helpers
+  store/
+    index.ts             configureStore
+    tasksSlice.ts        Entity adapter + thunks + WS reducers
+    selectors.ts         Memoized selectors (filter, sort, paginate)
+    hooks.ts             Typed useAppDispatch / useAppSelector
+  hooks/useTaskFeed.ts   WebSocket subscription with auto-reconnect
+  components/
+    TaskConsole.tsx      Root client component — data loading + layout
+    FilterBar.tsx        Type / status / search / sort controls
+    TaskList.tsx         Paginated table
+    TaskDetail.tsx       Selected task panel
+    StreamedSummary.tsx  SSE stream + react-markdown + rehype-sanitize
+  app/
+    providers.tsx        Redux <Provider> wrapper (client component)
+    layout.tsx           Root layout
+    page.tsx             Home page → <TaskConsole>
+buggy/
+  TaskTicker.tsx         Fixed version of the provided buggy component
+__tests__/
+  normalize.test.ts
+  selectors.test.ts
+  TaskList.test.tsx
+DECISIONS.md             Architecture decisions + bug hunt write-up
+```
