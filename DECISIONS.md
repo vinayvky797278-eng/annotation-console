@@ -2,115 +2,165 @@
 
 ## 1. Thunks vs RTK Query
 
-I chose **async thunks** over RTK Query. The fetch shape here is unusual: we need to load all pages upfront so that client-side filtering, sorting, and search work across the full dataset. RTK Query's cache is keyed per-endpoint-argument, so updating it from WebSocket events would require calling `updateQueryData` for every cached page key — fragile and hard to reason about. Thunks let me own the fetch loop (`fetchAllTaskPages`) and dispatch straight into the entity adapter, which is the single authoritative store for all tasks regardless of origin (REST or WS). The cost is that I don't get RTK Query's automatic cache invalidation, but we don't need it here: the cache strategy is "load once, patch via WS, revalidate on reload."
+I used **async thunks** instead of RTK Query.
 
-## 2. Normalization approach (`normalize.ts`)
+We need to load all 137 tasks upfront so client-side filtering, sorting, and search work across the full dataset. RTK Query caches data per page — patching it from WebSocket events would mean updating every page's cache separately, which gets messy fast. Thunks give us one simple flow: fetch all pages → dump everything into a single entity adapter → WebSocket events patch that same adapter. Clean, predictable.
 
-The raw API is deliberately messy. The design rule I followed: **never crash, never silently drop**. Every field has an explicit fallback and a `console.warn` so data loss is visible during development. Specific choices:
-- `status`: strip non-alpha characters, lowercase, match against known values → `TaskStatus.Unknown` if unrecognised. This handles "InProgress", "BLOCKED", "QA", and any future casing variant.
-- `annotationCount`: `Number(raw)` handles both `"9"` and `9`; falls back to `0` if NaN.
-- `updatedAt`: epoch-ms passes through; ISO strings are parsed with `Date.parse()`.
-- `meta`: only `string | number | boolean` primitives are kept; nested objects/arrays are dropped with a warning (they'd need a schema to be useful).
-- Unknown `type` values (e.g. `"video"`) become `'unknown'` — they appear in the UI as such rather than being hidden.
+**Trade-off:** We write loading/error state manually instead of getting it for free from RTK Query. Worth it here.
 
-## 3. Discriminated union on `type`
+---
 
-Tasks are a discriminated union `ImageTask | AudioTask | TextTask | UnknownTask` because the type field is the natural discriminant and TypeScript narrows correctly on it. Each variant extends a shared `TaskBase` so there's no duplication. The normalizer returns `Task` via a safe cast after `normalizeType` guarantees the four literals.
+## 2. Normalizer (`normalize.ts`)
 
-## 4. Entity adapter
+The API sends messy data on purpose. Our rule: **never crash, never silently lose data.**
 
-`createEntityAdapter` gives a normalised, id-keyed map. This makes WS updates `O(1)` — we call `updateOne` with the task id. Without it, WS `task.updated` would need `Array.find`, which is `O(n)` per event. It also makes the selectors clean: adapter selectors + `createSelector` compose naturally.
+Every bad value gets a safe fallback + a `console.warn` so it's visible during development:
 
-## 5. Real-time merge strategy
+| Field | Problem | Fix |
+|---|---|---|
+| `status` | "InProgress", "BLOCKED", "QA" — inconsistent casing | Lowercase + strip symbols → match known values → `Unknown` if unrecognised |
+| `updatedAt` | Sometimes a number (epoch ms), sometimes an ISO string | `typeof` check → `Date.parse()` for strings → `0` if unparseable |
+| `annotationCount` | Sometimes sent as `"9"` (string) | `Number(raw)` → `0` if NaN |
+| `type` | "video" is not in our system | Becomes `'unknown'` — still shows in UI |
+| `meta` | Free-form, can be anything | Keep only primitives, drop the rest with a warning |
 
-WebSocket events patch the entity adapter directly via `wsTaskUpdated`, `wsTaskAssigned`, and `wsAnnotationCreated`. For events that reference a task ID not currently in the store (e.g. a task on a page not yet loaded), we **skip the update and log a debug message**. The alternative — triggering a fetch for the unknown task — would require managing in-flight fetches per-id and adds meaningful complexity for a case that self-heals on the next full reload. Annotators can always click "reload" if they need a task they haven't seen yet.
+---
 
-The WS hook (`useTaskFeed`) reconnects automatically with a 3 s delay when the socket closes. An `unmountedRef` guards against reconnecting after the component unmounts.
+## 3. Why a discriminated union for Task type?
 
-## 6. Streamed markdown — exactly where sanitization happens
+```ts
+type Task = ImageTask | AudioTask | TextTask | UnknownTask
+```
 
-The summary stream is consumed with the Fetch `ReadableStream` API and parsed as SSE frames manually. Each chunk is JSON-decoded (the server wraps chunks with `JSON.stringify`) and appended to a `markdown` string in state.
+The `type` field is the natural way to split tasks. TypeScript can narrow the type inside an `if (task.type === 'image')` block — so type-specific fields are safe at compile time. A single interface with everything optional gives no safety guarantees.
 
-The markdown string is then passed to `<ReactMarkdown rehypePlugins={[rehypeSanitize]}>`.
+---
 
-**`react-markdown` never calls `dangerouslySetInnerHTML`** — it converts markdown to a React element tree internally. `rehype-sanitize` runs as a rehype plugin, meaning it operates on the **hast (HTML AST)** before any serialization. The plugin removes disallowed tags (`<script>`, `<iframe>`, etc.) and disallowed attributes (`onerror`, `onclick`, etc.) at the AST node level. The XSS payloads in the stream (`<img src=x onerror="...">` and `<script>alert(...)</script>`) are stripped here before they ever reach the DOM.
+## 4. Entity Adapter
 
-This is safer than `marked` + `DOMPurify` because there is no intermediate raw HTML string that could be injected. The sanitization boundary is inside the rendering pipeline, not applied after the fact.
+Instead of storing tasks as a plain array, `createEntityAdapter` stores them as a map:
+```
+{ ids: ["t1", "t2"], entities: { "t1": {...}, "t2": {...} } }
+```
 
-## 7. IndexedDB caching strategy
+When a WebSocket event says "task t55 changed" — we jump straight to `entities["t55"]` in **O(1)**. With a plain array we'd have to loop through all 137 tasks every time.
 
-On app mount:
-1. Read from `localforage` → if non-empty, dispatch `loadCachedTasks` (sets `isStale: true`). The UI shows a "Showing cached data — refreshing…" banner immediately.
-2. Fire `fetchAllTaskPages`. As pages arrive, tasks are upserted into the adapter.
-3. On `fulfilled`, `isStale` is set to `false`, the banner disappears.
-4. After the full load, `saveTasks` writes the complete task array to localforage — **fire-and-forget** (no `await`) so it never blocks the render thread.
+---
 
-The key is `tasks_v1`. If the schema changes in a future version, bump to `tasks_v2` and the old cache is ignored (not a conflict).
+## 5. Real-time (WebSocket)
 
-We do **not** use a TTL. Fresh data is always fetched; the cache only serves to eliminate blank-screen flicker on reload. Showing `isStale: true` until fresh data arrives means the user is never deceived about data freshness.
+WebSocket events directly patch the entity adapter. Three event types:
+- `task.updated` → update status + timestamp
+- `task.assigned` → update assignee
+- `annotation.created` → increment annotation count
+
+**Edge case — event for a task not in the store:** We skip it and log a debug message. The task might be on a page not yet loaded. It self-heals on next full reload. Triggering a fetch for every unknown task ID would add a lot of complexity for a rare case.
+
+The hook reconnects automatically after 3 seconds if the socket drops. An `unmountedRef` prevents reconnecting after the component unmounts.
+
+---
+
+## 6. Streamed Markdown — XSS Safety
+
+The server deliberately injects XSS into the stream:
+```
+<img src=x onerror="alert('xss')">
+<script>alert('xss-script')</script>
+```
+
+**How we block it:**
+
+We use `react-markdown` + `rehype-sanitize`.
+
+- `react-markdown` **never calls `dangerouslySetInnerHTML`** — it converts markdown directly to React elements.
+- `rehype-sanitize` runs as a plugin on the HTML syntax tree (hast) **before** anything reaches the DOM. It strips unsafe tags (`<script>`, `<iframe>`) and unsafe attributes (`onerror`, `onclick`) at the tree level.
+
+By the time React renders anything, the dangerous content is already gone.
+
+> This is safer than `marked + DOMPurify` which sanitizes a raw HTML string — a less reliable boundary.
+
+---
+
+## 7. IndexedDB Cache (localforage)
+
+On every app load:
+
+1. **Read cache immediately** → show tasks right away (marked as stale with a banner)
+2. **Fetch fresh data** → as pages load, replace cached data
+3. **Banner disappears** when fresh data is fully loaded
+4. **Write to cache** after full load — fire-and-forget (no `await`) so it doesn't block the UI
+
+Cache key is `tasks_v1`. If the data shape changes, bump to `tasks_v2` — old cache is ignored automatically.
+
+---
 
 ## 8. Pagination
 
-All 137 tasks are loaded upfront in parallel page requests. The UI does client-side pagination, filtering, sorting, and search over the full dataset. This is the right call for 137 tasks: a paginated-only approach would mean filtering applies only to the current page, which would be confusing.
+All 137 tasks are loaded upfront. Filtering and pagination happen on the client.
 
-The `fetchAllTaskPages` thunk fetches page 1 first (to get `total`), dispatches it so the UI renders immediately, then fires the remaining pages in `Promise.all`.
+Why not server-side pagination? Because then filtering by "audio" would only search the current page — missing audio tasks on other pages. For 137 tasks, loading everything once is fast enough.
 
-## 9. What I handled for messy/edge data
+Page 1 is fetched first and shown immediately. Remaining pages load in parallel via `Promise.all`.
 
-- Status: all known casing variants + unknown fallback
-- Type: unknown types preserved as `'unknown'` in the union
-- Timestamps: both epoch-ms and ISO 8601
-- `annotationCount`: numeric strings → numbers
-- `assignee: null` → preserved as null (not coerced)
-- Non-primitive meta values: dropped with a warning
-- WS events for unloaded tasks: skipped with a debug log
-- SSE stream: malformed `data:` lines skipped, `AbortError` not surfaced to UI
+---
 
-## 10. What I deliberately didn't handle
+## 9. What I handled
 
-- Server-side filtering: the mock doesn't support it, and 137 tasks is small enough to filter client-side.
-- Deduplicating tasks across WS and REST: `upsertMany` / `upsertOne` handle this — the last write wins, which is correct since WS events carry authoritative server state.
-- Auth: not in scope.
-- Optimistic updates: not attempted (bonus feature, core wasn't fully solid yet).
+- All status casing variants from the mock
+- Mixed timestamp formats (epoch ms + ISO string)
+- `annotationCount` as string or number
+- `assignee: null` (unassigned tasks)
+- Unknown task types (shown as `'unknown'`)
+- WebSocket events for unloaded tasks (skipped gracefully)
+- Stream errors and task-switch cancellation (AbortController)
 
-## 11. What I'd do differently or next with more time
+## 10. What I skipped (intentionally)
 
-- Add a proper loading skeleton instead of a simple text placeholder.
-- Cache individual page responses in the thunk so re-fetching a known page (e.g. filter reset) hits the in-memory cache before the network.
-- Add an `updatedAt` timestamp to the IndexedDB entry so very stale caches (> N hours) are ignored and a full reload is forced.
-- For large datasets, switch to server-side pagination and accept that filters only apply to the loaded page — surface this limitation clearly in the UI.
-- Add `redux-persist` for filter and sort state so selections survive reload.
+- **Server-side filtering** — mock doesn't support it; 137 tasks is fine client-side
+- **Auth** — out of scope
+- **Optimistic updates** — bonus feature; core needed to be solid first
 
-## 12. AI usage
+## 11. What I'd improve with more time
 
-Claude (via Claude Code) was used to scaffold the initial file structure and boilerplate. I reviewed each file for correctness and made adjustments to:
-- The normalizer's `normalizeStatus` regex to handle all the mock's casing variants correctly.
-- The SSE parser's double-newline splitting logic (the original had an off-by-one on the buffer tail).
-- The `useTaskFeed` reconnect guard (`unmountedRef`) to prevent reconnecting after unmount.
-- The `selectors.test.ts` preloaded-state shape to match the actual slice's `ExtraState` type.
+- Loading skeleton instead of plain text placeholder
+- TTL on IndexedDB cache so very old caches force a fresh load
+- `redux-persist` to save filter/sort selections across reloads
+- Proper error retry on failed page fetches
 
-Every non-trivial decision in this file reflects code I understand and can modify in the interview.
+## 12. AI Usage
+
+Claude Code was used to scaffold file structure and boilerplate. I reviewed and adjusted:
+- The `normalizeStatus` logic to handle all mock casing variants
+- The SSE buffer-splitting logic (off-by-one on the frame tail)
+- The `unmountedRef` guard in `useTaskFeed`
+- Test preloaded-state shape to match the slice's actual type
+
+Every decision here is something I understand and can explain or modify live.
 
 ---
 
 ## Part 2: Bug Hunt — `buggy/TaskTicker.tsx`
 
-### Bug A — Stale closure in `setInterval`
-**Root cause:** `setTick(tick + 1)` captures `tick` from the closure at mount time (`0`). Because the dependency array is `[]`, the interval callback is never re-created, so `tick` is always `0` in the closure and the counter oscillates between 0 and 1.  
-**Fix:** Use the functional update form `setTick(prev => prev + 1)`, which reads the current state from React rather than from the stale closure.
+### Bug A — Stale closure (counter never works)
+`setTick(tick + 1)` with `[]` deps captures `tick = 0` forever — counter never goes past 1.
+**Fix:** `setTick(prev => prev + 1)` — reads current value from React, not the closure.
 
-### Bug B1 — Fetch on null `selectedId`
-**Root cause:** The effect runs on mount when `selectedId` is `null`, sending a request to `/api/tasks/null`. The server returns 404 and the component tries to push an error object into the tasks array.  
-**Fix:** Guard with `if (!selectedId) return;` at the top of the effect.
+### Bug B1 — Fetch fires when nothing is selected
+On mount `selectedId` is `null` → requests `/api/tasks/null` → 404.
+**Fix:** `if (!selectedId) return;` at the top of the effect.
 
-### Bug B2 — State mutation in `setTasks`
-**Root cause:** `prev.push(t)` mutates the existing array in place and returns the same reference. React's `setState` does a reference equality check — same array reference → no re-render → task never appears.  
-**Fix:** Return a new array: `setTasks(prev => [...prev, t])`.
+### Bug B2 — Mutating state causes no re-render
+`prev.push(t)` mutates the same array → same reference → React skips re-render → task never appears.
+**Fix:** `setTasks(prev => [...prev, t])` — new array = new reference = re-render.
 
-### Bug C — `Array.sort()` mutates state
-**Root cause:** `tasks.sort(...)` sorts the state array in place. React state must never be mutated outside of a reducer. This can cause subtle rendering inconsistencies and violates React's immutability contract.  
-**Fix:** Spread first: `[...tasks].sort(...)`.
+### Bug C — Sort mutates state
+`tasks.sort()` sorts in place, directly modifying React state.
+**Fix:** `[...tasks].sort(...)` — copy first, then sort.
 
-### Bug D — `key={i}` (array index as React key)
-**Root cause:** When the list is re-sorted (which happens every render because of Bug C — and still after fixing it), React uses the key to reconcile DOM nodes. An index key means React maps the new position to the old node, causing wrong nodes to be reused and incorrect state (e.g. click handlers pointing to the wrong task).  
-**Fix:** Use the stable, unique `task.id` as the key.
+### Bug D — Index used as React key
+`key={i}` means keys are based on position. When the list re-sorts, React reuses the wrong DOM nodes.
+**Fix:** `key={t.id}` — stable, unique identifier.
+
+### Extra — No fetch cleanup
+If `selectedId` changes before the fetch completes, the stale response still runs and adds the wrong task.
+**Fix:** Added `AbortController` to cancel the old fetch when `selectedId` changes.
